@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #070b14;
+    color: #e2e8f0;
+    font-family: var(--font-sans);
+  }
+}
+
+/* Precision astronomical range sliders */
+input[type="range"].astro-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].astro-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(148, 163, 184, 0.28);
+}
+
+input[type="range"].astro-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 9999px;
+  background: #f8fafc;
+  border: 2px solid #0f172a;
+  box-shadow: 0 0 0 1px rgba(148, 163, 184, 0.4);
+  margin-top: -5.5px;
+  transition: transform 0.12s ease;
+}
+
+input[type="range"].astro-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+
+input[type="range"].astro-slider:focus-visible {
+  outline: none;
+}
+
+input[type="range"].astro-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.45);
+}
+
+input[type="range"].astro-slider-cyan::-webkit-slider-thumb {
+  background: #22d3ee;
+}
+
+input[type="range"].astro-slider-amber::-webkit-slider-thumb {
+  background: #f59e0b;
+}
+
+input[type="range"].astro-slider-emerald::-webkit-slider-thumb {
+  background: #34d399;
+}
+
+/* Custom thin scrollbars inside drawers */
+.astro-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.astro-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.astro-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+.astro-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+}
