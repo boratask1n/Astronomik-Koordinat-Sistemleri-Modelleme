@@ -2,5 +2,5 @@
   "name": "Gök Küresi ve Astronomik Koordinat Modeli",
   "description": "Dünya üzerindeki gözlemciden ufuksal ve ekvatoryal koordinat sistemlerinin enleme göre nasıl çizildiğini ve eğildiğini gösteren etkileşimli 3B gök küresi modeli.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

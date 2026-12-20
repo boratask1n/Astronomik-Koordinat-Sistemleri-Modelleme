@@ -5,8 +5,11 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   AstronomyState,
   AzimuthOrigin,
+  CoordinateSystemId,
   DEG2RAD,
+  GALACTIC_INCLINATION_DEG,
   OBLIQUITY_DEG,
+  SolarEphemeris,
   formatDeg,
 } from '../astronomy/math';
 import { CameraPresetId, LayerFlags } from '../astronomy/lessons';
@@ -22,7 +25,11 @@ import {
 
 export interface CelestialViewportProps {
   astro: AstronomyState;
+  solar: SolarEphemeris;
+  trackingSun: boolean;
   azimuthOrigin: AzimuthOrigin;
+  activeSystem: CoordinateSystemId;
+  levelSystemPlane: boolean;
   frameBlend: number; // 0 = Dünya ekseni dik, 1 = Ufuk yatay
   layers: LayerFlags;
   isPlaying: boolean;
@@ -57,10 +64,33 @@ const LABEL_DEFS: LabelDef[] = [
   { id: 'altitude', colorClass: 'text-cyan-200 border-cyan-400/70', defaultText: 'h' },
   { id: 'declination', colorClass: 'text-amber-200 border-amber-400/70', defaultText: 'δ' },
   { id: 'hourAngle', colorClass: 'text-amber-300 border-amber-500/70', defaultText: 'H' },
+  { id: 'rightAscension', colorClass: 'text-violet-300 border-violet-400/70', defaultText: 'α' },
   { id: 'phiPole', colorClass: 'text-emerald-300 border-emerald-500/70', defaultText: 'φ' },
   { id: 'phiEq', colorClass: 'text-amber-300 border-amber-500/70', defaultText: '90°−φ' },
   { id: 'phiZenith', colorClass: 'text-emerald-200 border-emerald-500/60', defaultText: 'φ' },
+  { id: 'earthPhi', colorClass: 'text-emerald-200 border-emerald-400/80 font-semibold', defaultText: 'Enlem φ' },
+  { id: 'pzxPZ', colorClass: 'text-rose-200 border-rose-400/75', defaultText: '90°−φ' },
+  { id: 'pzxPX', colorClass: 'text-rose-200 border-rose-400/75', defaultText: '90°−δ' },
+  { id: 'pzxZX', colorClass: 'text-rose-200 border-rose-400/75', defaultText: 'z=90°−h' },
+  { id: 'solsticeSummer', colorClass: 'text-yellow-200 border-yellow-400/70', defaultText: '21 Haz (λ=90°)' },
+  { id: 'solsticeWinter', colorClass: 'text-sky-200 border-sky-400/70', defaultText: '21 Ara (λ=270°)' },
+  { id: 'equinoxAutumn', colorClass: 'text-violet-200 border-violet-400/60', defaultText: '23 Eyl (λ=180°)' },
+  { id: 'eclipticSun', colorClass: 'text-yellow-200 border-amber-400/90 font-semibold', defaultText: '☉ Güneş' },
+  { id: 'nep', colorClass: 'text-violet-200 border-violet-400/80 font-semibold', defaultText: 'NEP (Kuzey Ekliptik)' },
+  { id: 'sep', colorClass: 'text-violet-400 border-violet-600/60', defaultText: 'SEP' },
+  { id: 'eclLon', colorClass: 'text-violet-300 border-violet-400/80', defaultText: 'λ' },
+  { id: 'eclLat', colorClass: 'text-violet-200 border-violet-400/80', defaultText: 'β' },
+  { id: 'obliqProof', colorClass: 'text-violet-200 border-violet-400/70', defaultText: 'ε=23.4°' },
+  { id: 'ngp', colorClass: 'text-pink-200 border-pink-400/80 font-semibold', defaultText: 'NGP (Kuzey Galaktik)' },
+  { id: 'sgp', colorClass: 'text-pink-400 border-pink-600/60', defaultText: 'SGP' },
+  { id: 'galCenter', colorClass: 'text-pink-200 border-pink-400/85 font-semibold', defaultText: 'GC · Sgr A* (l=0°)' },
+  { id: 'gal90', colorClass: 'text-pink-300 border-pink-500/65', defaultText: 'l=90° (Kuğu)' },
+  { id: 'galAnti', colorClass: 'text-pink-400/90 border-pink-700/60', defaultText: 'l=180° (Antimerkez)' },
+  { id: 'galLon', colorClass: 'text-pink-300 border-pink-400/80', defaultText: 'l' },
+  { id: 'galLat', colorClass: 'text-pink-200 border-pink-400/80', defaultText: 'b' },
+  { id: 'galInclProof', colorClass: 'text-pink-200 border-pink-400/70', defaultText: 'i_G=62.9°' },
   { id: 'observer', colorClass: 'text-emerald-300 border-emerald-400/70', defaultText: 'Gözlemci' },
+  { id: 'tangentHorizon', colorClass: 'text-cyan-300 border-cyan-400/70', defaultText: 'Teğet Ufuk' },
 ];
 
 const CAMERA_PRESET_POSITIONS: Record<CameraPresetId, [number, number, number]> = {
@@ -74,11 +104,14 @@ const CAMERA_PRESET_POSITIONS: Record<CameraPresetId, [number, number, number]> 
 // Reusable module-scope math objects (Zero GC inside render loop)
 const _projVec = new THREE.Vector3();
 const _camTargetPos = new THREE.Vector3();
-const _vA = new THREE.Vector3();
-const _vB = new THREE.Vector3();
-const _vC = new THREE.Vector3();
 const _vU = new THREE.Vector3();
 const _vV = new THREE.Vector3();
+const _basisX = new THREE.Vector3();
+const _basisY = new THREE.Vector3();
+const _basisZ = new THREE.Vector3();
+const _basisMat = new THREE.Matrix4();
+const _targetWorldQuat = new THREE.Quaternion();
+const _xAxis = new THREE.Vector3(1, 0, 0);
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -97,7 +130,11 @@ function detectSoftwareWebGL(): boolean {
 
 export const CelestialViewport: React.FC<CelestialViewportProps> = ({
   astro,
+  solar,
+  trackingSun,
   azimuthOrigin,
+  activeSystem,
+  levelSystemPlane,
   frameBlend,
   layers,
   isPlaying,
@@ -114,7 +151,11 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
   // Store latest props in refs so the WebGL scene never tears down on state changes
   const propsRef = useRef({
     astro,
+    solar,
+    trackingSun,
     azimuthOrigin,
+    activeSystem,
+    levelSystemPlane,
     frameBlend,
     layers,
     isPlaying,
@@ -124,7 +165,11 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
   });
   propsRef.current = {
     astro,
+    solar,
+    trackingSun,
     azimuthOrigin,
+    activeSystem,
+    levelSystemPlane,
     frameBlend,
     layers,
     isPlaying,
@@ -154,7 +199,18 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
   // Mark geometry dirty whenever astronomical parameters or layers change
   useEffect(() => {
     controllerRef.current?.markDirty();
-  }, [astro, frameBlend, layers, isPlaying, highlightTermId]);
+  }, [
+    astro,
+    solar,
+    trackingSun,
+    activeSystem,
+    levelSystemPlane,
+    frameBlend,
+    layers,
+    isPlaying,
+    playSpeedHoursPerSec,
+    highlightTermId,
+  ]);
 
   useEffect(() => {
     const mount = containerRef.current;
@@ -546,24 +602,315 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
     eqTicks.computeBoundingSphere();
     equatorialGroup.add(eqTicks);
 
-    // Ecliptic Ring (tilted 23.44° around Vernal Equinox axis, inside equatorialGroup)
+    // Ecliptic Ring, Plane Disc, 30° Ticks & NEP–SEP Spindle (tilted 23.44° around Vernal Equinox axis)
     const eclipticGroup = new THREE.Group();
     equatorialGroup.add(eclipticGroup);
-    const eclipticRingGeo = new THREE.TorusGeometry(SPHERE_RADIUS, 0.02, 10, 128);
+    const obliqRad = OBLIQUITY_DEG * DEG2RAD;
+
+    // eclipticFrameGroup has XZ = Ecliptic Plane, +Y = NEP, -Y = SEP, +Z = Vernal Equinox (λ=0°), +X = Summer Solstice (λ=90°)
+    const eclipticFrameGroup = new THREE.Group();
+    eclipticFrameGroup.rotation.z = obliqRad;
+    eclipticGroup.add(eclipticFrameGroup);
+
+    const eclipticRingGeo = new THREE.TorusGeometry(SPHERE_RADIUS, 0.026, 12, 144);
     eclipticRingGeo.rotateX(Math.PI / 2);
     const eclipticRing = new THREE.Mesh(
       eclipticRingGeo,
       new THREE.MeshStandardMaterial({
         color: 0xa78bfa,
-        roughness: 0.3,
-        metalness: 0.6,
+        roughness: 0.28,
+        metalness: 0.65,
+        emissive: 0x5b21b6,
+        emissiveIntensity: 0.5,
+      })
+    );
+    eclipticFrameGroup.add(eclipticRing);
+
+    const eclipticDiscGeo = new THREE.CircleGeometry(SPHERE_RADIUS, 96);
+    eclipticDiscGeo.rotateX(-Math.PI / 2);
+    const eclipticDiscMat = new THREE.MeshBasicMaterial({
+      color: 0x8b5cf6,
+      transparent: true,
+      opacity: 0.06,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const eclipticDisc = new THREE.Mesh(eclipticDiscGeo, eclipticDiscMat);
+    eclipticDisc.renderOrder = 1;
+    eclipticFrameGroup.add(eclipticDisc);
+
+    // 12 Ecliptic Longitude ticks (every 30°, matching the 12 Zodiac sectors)
+    const eclTicks = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.025, 0.025, 0.17),
+      new THREE.MeshStandardMaterial({ color: 0xddd6fe, roughness: 0.3, metalness: 0.7 }),
+      12
+    );
+    for (let i = 0; i < 12; i++) {
+      const ang = (i / 12) * Math.PI * 2;
+      tickDummy.position.set(Math.sin(ang) * SPHERE_RADIUS, 0, Math.cos(ang) * SPHERE_RADIUS);
+      tickDummy.rotation.set(0, ang, 0);
+      tickDummy.scale.setScalar(i % 3 === 0 ? 1.5 : 1);
+      tickDummy.updateMatrix();
+      eclTicks.setMatrixAt(i, tickDummy.matrix);
+    }
+    eclTicks.instanceMatrix.needsUpdate = true;
+    eclTicks.computeBoundingSphere();
+    eclipticFrameGroup.add(eclTicks);
+
+    // NEP – SEP Axis Spindle & Pole Nodes
+    const eclAxisGroup = new THREE.Group();
+    eclipticFrameGroup.add(eclAxisGroup);
+    const eclAxisMesh = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.018, 0.018, SPHERE_RADIUS * 2.08, 10),
+      new THREE.MeshStandardMaterial({
+        color: 0xa78bfa,
+        roughness: 0.25,
+        metalness: 0.82,
         emissive: 0x4c1d95,
         emissiveIntensity: 0.45,
       })
     );
-    // Tilt around +Z (Vernal Equinox local axis before LST rotation)
-    eclipticRing.rotation.z = OBLIQUITY_DEG * DEG2RAD;
-    eclipticGroup.add(eclipticRing);
+    eclAxisGroup.add(eclAxisMesh);
+    const nepCone = new THREE.Mesh(
+      new THREE.ConeGeometry(0.078, 0.25, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0xc4b5fd,
+        emissive: 0x7c3aed,
+        emissiveIntensity: 0.6,
+        roughness: 0.25,
+        metalness: 0.75,
+      })
+    );
+    nepCone.position.set(0, SPHERE_RADIUS + 0.16, 0);
+    eclAxisGroup.add(nepCone);
+    const nepNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.105, 16, 16),
+      new THREE.MeshStandardMaterial({
+        color: 0xc4b5fd,
+        emissive: 0x7c3aed,
+        emissiveIntensity: 0.85,
+        roughness: 0.2,
+        metalness: 0.45,
+      })
+    );
+    nepNode.position.set(0, SPHERE_RADIUS, 0);
+    eclAxisGroup.add(nepNode);
+    const sepNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09, 14, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0x6d28d9,
+        emissive: 0x4c1d95,
+        emissiveIntensity: 0.45,
+        roughness: 0.3,
+        metalness: 0.5,
+      })
+    );
+    sepNode.position.set(0, -SPHERE_RADIUS, 0);
+    eclAxisGroup.add(sepNode);
+
+    // Summer Solstice (+23.44°, λ=90°) & Winter Solstice (-23.44°, λ=270°) nodes on Ecliptic
+    const summerSolsticeNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09, 14, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0xfde047,
+        emissive: 0xeab308,
+        emissiveIntensity: 0.9,
+        roughness: 0.2,
+        metalness: 0.3,
+      })
+    );
+    summerSolsticeNode.position.set(
+      SPHERE_RADIUS * Math.cos(obliqRad),
+      SPHERE_RADIUS * Math.sin(obliqRad),
+      0
+    );
+    eclipticGroup.add(summerSolsticeNode);
+
+    const winterSolsticeNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09, 14, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0x7dd3fc,
+        emissive: 0x0284c7,
+        emissiveIntensity: 0.85,
+        roughness: 0.2,
+        metalness: 0.3,
+      })
+    );
+    winterSolsticeNode.position.set(
+      -SPHERE_RADIUS * Math.cos(obliqRad),
+      -SPHERE_RADIUS * Math.sin(obliqRad),
+      0
+    );
+    eclipticGroup.add(winterSolsticeNode);
+
+    // Autumnal Equinox node (23 Eylül, λ=180°, α=12h, δ=0°)
+    const autumnEquinoxNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.085, 14, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0xc4b5fd,
+        emissive: 0x6d28d9,
+        emissiveIntensity: 0.7,
+        roughness: 0.25,
+        metalness: 0.4,
+      })
+    );
+    autumnEquinoxNode.position.set(0, 0, -SPHERE_RADIUS);
+    eclipticGroup.add(autumnEquinoxNode);
+
+    // Live Date-Driven Sun Marker along the Ecliptic (visible when observing a star + Ecliptic on)
+    const eclipticSunNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.135, 18, 18),
+      new THREE.MeshStandardMaterial({
+        color: 0xfef08a,
+        emissive: 0xf59e0b,
+        emissiveIntensity: 1.5,
+        roughness: 0.15,
+        metalness: 0.15,
+      })
+    );
+    eclipticGroup.add(eclipticSunNode);
+
+    // 7B. GALACTIC SYSTEM GROUP (IAU 1958 / J2000 — oriented via basis [g90, NGP, GC])
+    // Local XZ = Milky Way Galactic Plane, +Y = NGP, -Y = SGP, +Z = Galactic Center (Sgr A*, l=0°), +X = l=90°
+    const galacticGroup = new THREE.Group();
+    worldRoot.add(galacticGroup);
+
+    const galRingGeo = new THREE.TorusGeometry(SPHERE_RADIUS, 0.028, 12, 144);
+    galRingGeo.rotateX(Math.PI / 2);
+    const galRing = new THREE.Mesh(
+      galRingGeo,
+      new THREE.MeshStandardMaterial({
+        color: 0xf472b6,
+        roughness: 0.26,
+        metalness: 0.65,
+        emissive: 0x9d174d,
+        emissiveIntensity: 0.55,
+      })
+    );
+    galacticGroup.add(galRing);
+
+    const galDiscGeo = new THREE.CircleGeometry(SPHERE_RADIUS, 96);
+    galDiscGeo.rotateX(-Math.PI / 2);
+    const galDiscMat = new THREE.MeshBasicMaterial({
+      color: 0xec4899,
+      transparent: true,
+      opacity: 0.065,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const galDisc = new THREE.Mesh(galDiscGeo, galDiscMat);
+    galDisc.renderOrder = 1;
+    galacticGroup.add(galDisc);
+
+    // 12 Galactic Longitude ticks (every 30° from l=0° GC)
+    const galTicks = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.025, 0.025, 0.17),
+      new THREE.MeshStandardMaterial({ color: 0xfbcfe8, roughness: 0.3, metalness: 0.7 }),
+      12
+    );
+    for (let i = 0; i < 12; i++) {
+      const ang = (i / 12) * Math.PI * 2;
+      tickDummy.position.set(Math.sin(ang) * SPHERE_RADIUS, 0, Math.cos(ang) * SPHERE_RADIUS);
+      tickDummy.rotation.set(0, ang, 0);
+      tickDummy.scale.setScalar(i % 3 === 0 ? 1.5 : 1);
+      tickDummy.updateMatrix();
+      galTicks.setMatrixAt(i, tickDummy.matrix);
+    }
+    galTicks.instanceMatrix.needsUpdate = true;
+    galTicks.computeBoundingSphere();
+    galacticGroup.add(galTicks);
+
+    // NGP – SGP Axis Spindle & Nodes
+    const galAxisMesh = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.018, 0.018, SPHERE_RADIUS * 2.08, 10),
+      new THREE.MeshStandardMaterial({
+        color: 0xf472b6,
+        roughness: 0.25,
+        metalness: 0.82,
+        emissive: 0x831843,
+        emissiveIntensity: 0.45,
+      })
+    );
+    galacticGroup.add(galAxisMesh);
+
+    const ngpCone = new THREE.Mesh(
+      new THREE.ConeGeometry(0.078, 0.25, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0xf9a8d4,
+        emissive: 0xdb2777,
+        emissiveIntensity: 0.65,
+        roughness: 0.24,
+        metalness: 0.75,
+      })
+    );
+    ngpCone.position.set(0, SPHERE_RADIUS + 0.16, 0);
+    galacticGroup.add(ngpCone);
+
+    const ngpNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.105, 16, 16),
+      new THREE.MeshStandardMaterial({
+        color: 0xf9a8d4,
+        emissive: 0xdb2777,
+        emissiveIntensity: 0.85,
+        roughness: 0.2,
+        metalness: 0.45,
+      })
+    );
+    ngpNode.position.set(0, SPHERE_RADIUS, 0);
+    galacticGroup.add(ngpNode);
+
+    const sgpNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09, 14, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0x9d174d,
+        emissive: 0x831843,
+        emissiveIntensity: 0.45,
+        roughness: 0.3,
+        metalness: 0.5,
+      })
+    );
+    sgpNode.position.set(0, -SPHERE_RADIUS, 0);
+    galacticGroup.add(sgpNode);
+
+    // Galactic Center (Sgr A*, l=0°, b=0°), l=90° (Cygnus), l=180° (Anticenter)
+    const galCenterNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.125, 16, 16),
+      new THREE.MeshStandardMaterial({
+        color: 0xfef08a,
+        emissive: 0xec4899,
+        emissiveIntensity: 1.25,
+        roughness: 0.18,
+        metalness: 0.3,
+      })
+    );
+    galCenterNode.position.set(0, 0, SPHERE_RADIUS);
+    galacticGroup.add(galCenterNode);
+
+    const gal90Node = new THREE.Mesh(
+      new THREE.SphereGeometry(0.085, 14, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0xf9a8d4,
+        emissive: 0xbe185d,
+        emissiveIntensity: 0.7,
+        roughness: 0.25,
+        metalness: 0.45,
+      })
+    );
+    gal90Node.position.set(SPHERE_RADIUS, 0, 0);
+    galacticGroup.add(gal90Node);
+
+    const galAntiNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.08, 14, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0xbe185d,
+        emissive: 0x831843,
+        emissiveIntensity: 0.5,
+        roughness: 0.3,
+        metalness: 0.4,
+      })
+    );
+    galAntiNode.position.set(0, 0, -SPHERE_RADIUS);
+    galacticGroup.add(galAntiNode);
 
     // Vernal Equinox Node (Υ)
     const vernalNode = new THREE.Mesh(
@@ -580,26 +927,22 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
 
     // 8. Star Beacon (multi-part composite: core + halo ring + sightline from origin)
     const starGroup = new THREE.Group();
-    const starCore = new THREE.Mesh(
-      new THREE.SphereGeometry(0.145, 20, 20),
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        emissive: 0xbae6fd,
-        emissiveIntensity: 1.6,
-        roughness: 0.1,
-        metalness: 0.1,
-      })
-    );
+    const starCoreMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: 0xbae6fd,
+      emissiveIntensity: 1.6,
+      roughness: 0.1,
+      metalness: 0.1,
+    });
+    const starCore = new THREE.Mesh(new THREE.SphereGeometry(0.145, 20, 20), starCoreMat);
     starGroup.add(starCore);
 
-    const starHalo = new THREE.Mesh(
-      new THREE.TorusGeometry(0.24, 0.018, 8, 32),
-      new THREE.MeshBasicMaterial({
-        color: 0x7dd3fc,
-        transparent: true,
-        opacity: 0.75,
-      })
-    );
+    const starHaloMat = new THREE.MeshBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.78,
+    });
+    const starHalo = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.018, 8, 32), starHaloMat);
     starGroup.add(starHalo);
     worldRoot.add(starGroup);
 
@@ -607,14 +950,12 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
       new THREE.Vector3(0, 0, 0),
       new THREE.Vector3(0, SPHERE_RADIUS, 0),
     ]);
-    const starSightLine = new THREE.Line(
-      starSightGeo,
-      new THREE.LineBasicMaterial({
-        color: 0xe0f2fe,
-        transparent: true,
-        opacity: 0.65,
-      })
-    );
+    const starSightMat = new THREE.LineBasicMaterial({
+      color: 0xe0f2fe,
+      transparent: true,
+      opacity: 0.65,
+    });
+    const starSightLine = new THREE.Line(starSightGeo, starSightMat);
     worldRoot.add(starSightLine);
 
     // Horizon Foot Marker (F) & Equator Foot Marker (Q)
@@ -637,6 +978,26 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
       })
     );
     worldRoot.add(equatorFootNode);
+
+    const eclipticFootNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.082, 14, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0xa78bfa,
+        emissive: 0x7c3aed,
+        emissiveIntensity: 0.75,
+      })
+    );
+    worldRoot.add(eclipticFootNode);
+
+    const galacticFootNode = new THREE.Mesh(
+      new THREE.SphereGeometry(0.082, 14, 14),
+      new THREE.MeshStandardMaterial({
+        color: 0xf472b6,
+        emissive: 0xdb2777,
+        emissiveIntensity: 0.75,
+      })
+    );
+    worldRoot.add(galacticFootNode);
 
     // 9. Dynamic Coordinate Groups (rebuilt cleanly when params change)
     const dynamicGroup = new THREE.Group();
@@ -684,9 +1045,40 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
     const violetArcMat = new THREE.MeshStandardMaterial({
       color: 0xa78bfa,
       emissive: 0x7c3aed,
-      emissiveIntensity: 0.45,
-      roughness: 0.3,
+      emissiveIntensity: 0.55,
+      roughness: 0.25,
       metalness: 0.5,
+    });
+    const violetThinLineMat = new THREE.LineBasicMaterial({
+      color: 0xa78bfa,
+      transparent: true,
+      opacity: 0.58,
+    });
+    const violetSectorMat = new THREE.MeshBasicMaterial({
+      color: 0x8b5cf6,
+      transparent: true,
+      opacity: 0.18,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const pinkArcMat = new THREE.MeshStandardMaterial({
+      color: 0xf472b6,
+      emissive: 0xdb2777,
+      emissiveIntensity: 0.6,
+      roughness: 0.25,
+      metalness: 0.5,
+    });
+    const pinkThinLineMat = new THREE.LineBasicMaterial({
+      color: 0xf472b6,
+      transparent: true,
+      opacity: 0.6,
+    });
+    const pinkSectorMat = new THREE.MeshBasicMaterial({
+      color: 0xec4899,
+      transparent: true,
+      opacity: 0.18,
+      side: THREE.DoubleSide,
+      depthWrite: false,
     });
     const emeraldSectorMat = new THREE.MeshBasicMaterial({
       color: 0x34d399,
@@ -736,6 +1128,26 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
     decSectorMesh.renderOrder = 3;
     dynamicGroup.add(decSectorMesh);
 
+    const eclLatSectorGeo = new THREE.BufferGeometry();
+    const eclLatSectorMesh = new THREE.Mesh(eclLatSectorGeo, violetSectorMat);
+    eclLatSectorMesh.renderOrder = 3;
+    dynamicGroup.add(eclLatSectorMesh);
+
+    const obliqSectorGeo = new THREE.BufferGeometry();
+    const obliqSectorMesh = new THREE.Mesh(obliqSectorGeo, violetSectorMat);
+    obliqSectorMesh.renderOrder = 3;
+    dynamicGroup.add(obliqSectorMesh);
+
+    const galLatSectorGeo = new THREE.BufferGeometry();
+    const galLatSectorMesh = new THREE.Mesh(galLatSectorGeo, pinkSectorMat);
+    galLatSectorMesh.renderOrder = 3;
+    dynamicGroup.add(galLatSectorMesh);
+
+    const galInclSectorGeo = new THREE.BufferGeometry();
+    const galInclSectorMesh = new THREE.Mesh(galInclSectorGeo, pinkSectorMat);
+    galInclSectorMesh.renderOrder = 3;
+    dynamicGroup.add(galInclSectorMesh);
+
     const phiPoleSectorGeo = new THREE.BufferGeometry();
     const phiPoleSectorMesh = new THREE.Mesh(phiPoleSectorGeo, emeraldSectorMat);
     phiPoleSectorMesh.renderOrder = 3;
@@ -772,6 +1184,16 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
     const raArcMesh = makeSwappableMesh(violetArcMat);
     const hourCircleLine = makeSwappableLine(amberThinLineMat);
 
+    const eclLonArcMesh = makeSwappableMesh(violetArcMat);
+    const eclLatArcMesh = makeSwappableMesh(violetArcMat);
+    const eclMeridianLine = makeSwappableLine(violetThinLineMat);
+    const obliqArcMesh = makeSwappableMesh(violetArcMat);
+
+    const galLonArcMesh = makeSwappableMesh(pinkArcMat);
+    const galLatArcMesh = makeSwappableMesh(pinkArcMat);
+    const galMeridianLine = makeSwappableLine(pinkThinLineMat);
+    const galInclArcMesh = makeSwappableMesh(pinkArcMat);
+
     const phiPoleArcMesh = makeSwappableMesh(emeraldArcMat);
     const phiEqArcMesh = makeSwappableMesh(amberArcMat);
     const phiZenithArcMesh = makeSwappableMesh(emeraldArcMat);
@@ -784,6 +1206,33 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
     const diurnalBelowLine = new THREE.LineSegments(new THREE.BufferGeometry(), diurnalBelowMat);
     dynamicGroup.add(diurnalAboveLine);
     dynamicGroup.add(diurnalBelowLine);
+
+    // Earth-Surface Geographic Latitude Proof Group (scaled dynamically by earthR in updateMorphTransform)
+    const earthLatGroup = new THREE.Group();
+    worldRoot.add(earthLatGroup);
+
+    const earthLatSectorGeo = new THREE.BufferGeometry();
+    const earthLatSectorMesh = new THREE.Mesh(
+      earthLatSectorGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x34d399,
+        transparent: true,
+        opacity: 0.36,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    earthLatSectorMesh.renderOrder = 4;
+    earthLatGroup.add(earthLatSectorMesh);
+
+    const earthLatArcMesh = new THREE.Mesh(new THREE.BufferGeometry(), emeraldArcMat);
+    earthLatGroup.add(earthLatArcMesh);
+
+    const earthEqRayLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 1, 0)]),
+      new THREE.LineBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.92 })
+    );
+    earthLatGroup.add(earthEqRayLine);
 
     const swapGeometry = (obj: THREE.Mesh | THREE.Line | THREE.LineSegments, nextGeo: THREE.BufferGeometry) => {
       obj.geometry.dispose();
@@ -802,13 +1251,25 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
 
     // Damped animation state
     let smoothBlend = propsRef.current.frameBlend;
-    let smoothLat = propsRef.current.astro.latitudeDeg;
     let geometryDirty = true;
 
     const rebuildDynamicGeometry = () => {
-      const { astro: a, azimuthOrigin: azOrg, layers: lyr } = propsRef.current;
+      const {
+        astro: a,
+        solar: sol,
+        trackingSun: isSunMode,
+        azimuthOrigin: azOrg,
+        activeSystem: activeSys,
+        levelSystemPlane: isLeveled,
+        layers: lyr,
+      } = propsRef.current;
       const phi = a.latitudeDeg * DEG2RAD;
       const dec = a.declinationDeg * DEG2RAD;
+
+      const showEcl = lyr.showEcliptic || activeSys === 'ecliptic';
+      const showGal = lyr.showGalactic || activeSys === 'galactic';
+      const showEclArcs = activeSys === 'ecliptic';
+      const showGalArcs = activeSys === 'galactic';
 
       // Align Earth & Equatorial group to latitude φ
       const eqRotX = (a.latitudeDeg - 90) * DEG2RAD;
@@ -816,23 +1277,81 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
       equatorialGroup.rotation.x = eqRotX;
 
       // Ecliptic rotates around local equatorial Y (polar axis) by LST so Vernal Equinox aligns!
-      // In equatorialGroup local coords: +Y = NCP, +Z = upperMeridianEq (H=0), -X = West (H=90°).
-      // Vernal Equinox is at Hour Angle H_vernal = LST (westward from +Z toward -X), which is rotateY(-LST)!
       const lstRad = a.lstHours * 15 * DEG2RAD;
       eclipticGroup.rotation.y = -lstRad;
-      eclipticGroup.visible = lyr.showEcliptic;
+      eclipticGroup.visible = showEcl;
+      eclAxisGroup.visible = showEclArcs;
+      eclipticDiscMat.opacity = activeSys === 'ecliptic' ? 0.085 : 0.04;
+
+      // Position live date-driven Sun along the Ecliptic ring at ecliptic longitude λ☉
+      const sunLamRad = sol.eclipticLongitudeDeg * DEG2RAD;
+      eclipticSunNode.position.set(
+        SPHERE_RADIUS * Math.sin(sunLamRad) * Math.cos(obliqRad),
+        SPHERE_RADIUS * Math.sin(sunLamRad) * Math.sin(obliqRad),
+        SPHERE_RADIUS * Math.cos(sunLamRad)
+      );
+      eclipticSunNode.visible = showEcl && !isSunMode;
+
+      // Align Galactic group via exact right-handed basis [g90 (l=90°), NGP (b=+90°), GC (l=0°)]
+      galacticGroup.visible = showGal;
+      if (showGal) {
+        _basisX.set(a.galactic90Unit.x, a.galactic90Unit.y, a.galactic90Unit.z).normalize();
+        _basisY.set(a.ngpUnit.x, a.ngpUnit.y, a.ngpUnit.z).normalize();
+        _basisZ.set(a.galacticCenterUnit.x, a.galacticCenterUnit.y, a.galacticCenterUnit.z).normalize();
+        _basisMat.makeBasis(_basisX, _basisY, _basisZ);
+        galacticGroup.quaternion.setFromRotationMatrix(_basisMat);
+        galDiscMat.opacity = activeSys === 'galactic' ? 0.085 : 0.045;
+      }
 
       // Update key points in worldRoot local coords
       const starPos = new THREE.Vector3(a.starUnit.x, a.starUnit.y, a.starUnit.z).multiplyScalar(SPHERE_RADIUS);
       const footHPos = new THREE.Vector3(a.horizonFootUnit.x, 0, a.horizonFootUnit.z).multiplyScalar(SPHERE_RADIUS);
       const footEqPos = new THREE.Vector3(a.equatorFootUnit.x, a.equatorFootUnit.y, a.equatorFootUnit.z).multiplyScalar(SPHERE_RADIUS);
+      const footEclPos = new THREE.Vector3(a.eclipticFootUnit.x, a.eclipticFootUnit.y, a.eclipticFootUnit.z).multiplyScalar(SPHERE_RADIUS);
+      const footGalPos = new THREE.Vector3(a.galacticFootUnit.x, a.galacticFootUnit.y, a.galacticFootUnit.z).multiplyScalar(SPHERE_RADIUS);
       const vernalPos = new THREE.Vector3(a.vernalEquinoxUnit.x, a.vernalEquinoxUnit.y, a.vernalEquinoxUnit.z).multiplyScalar(SPHERE_RADIUS);
       const ncpPos = new THREE.Vector3(a.ncpUnit.x, a.ncpUnit.y, a.ncpUnit.z).multiplyScalar(SPHERE_RADIUS);
       const scpPos = new THREE.Vector3(a.scpUnit.x, a.scpUnit.y, a.scpUnit.z).multiplyScalar(SPHERE_RADIUS);
+      const nepPos = new THREE.Vector3(a.nepUnit.x, a.nepUnit.y, a.nepUnit.z).multiplyScalar(SPHERE_RADIUS);
+      const sepPos = new THREE.Vector3(a.sepUnit.x, a.sepUnit.y, a.sepUnit.z).multiplyScalar(SPHERE_RADIUS);
+      const ngpPos = new THREE.Vector3(a.ngpUnit.x, a.ngpUnit.y, a.ngpUnit.z).multiplyScalar(SPHERE_RADIUS);
+      const sgpPos = new THREE.Vector3(a.sgpUnit.x, a.sgpUnit.y, a.sgpUnit.z).multiplyScalar(SPHERE_RADIUS);
+      const gcPos = new THREE.Vector3(a.galacticCenterUnit.x, a.galacticCenterUnit.y, a.galacticCenterUnit.z).multiplyScalar(SPHERE_RADIUS);
+      const g90Pos = new THREE.Vector3(a.galactic90Unit.x, a.galactic90Unit.y, a.galactic90Unit.z).multiplyScalar(SPHERE_RADIUS);
 
       starGroup.position.copy(starPos);
       // Orient star halo toward origin
       starHalo.lookAt(0, 0, 0);
+
+      // Visually differentiate above-horizon vs below-horizon & Sun vs Star states
+      // In leveled deep-sky Ecliptic/Galactic mode, keep the object luminous regardless of local horizon
+      const starBright = a.isAboveHorizon || (isLeveled && (activeSys === 'ecliptic' || activeSys === 'galactic'));
+      if (starBright) {
+        if (isSunMode) {
+          starCoreMat.color.setHex(0xfef08a);
+          starCoreMat.emissive.setHex(0xf59e0b);
+          starCoreMat.emissiveIntensity = 1.85;
+          starHaloMat.color.setHex(0xfde047);
+          starHaloMat.opacity = 0.85;
+          starSightMat.color.setHex(0xfef08a);
+          starSightMat.opacity = 0.72;
+        } else {
+          starCoreMat.color.setHex(0xffffff);
+          starCoreMat.emissive.setHex(0xbae6fd);
+          starCoreMat.emissiveIntensity = 1.6;
+          starHaloMat.color.setHex(0x7dd3fc);
+          starHaloMat.opacity = 0.78;
+          starSightMat.color.setHex(0xe0f2fe);
+          starSightMat.opacity = 0.65;
+        }
+      } else {
+        starCoreMat.color.setHex(isSunMode ? 0xb45309 : 0x94a3b8);
+        starCoreMat.emissive.setHex(isSunMode ? 0xd97706 : 0x38bdf8);
+        starCoreMat.emissiveIntensity = 0.35;
+        starHaloMat.color.setHex(isSunMode ? 0xf59e0b : 0x7dd3fc);
+        starHaloMat.opacity = 0.24;
+        starSightMat.opacity = 0.2;
+      }
 
       const sightAttr = starSightLine.geometry.attributes.position as THREE.BufferAttribute;
       sightAttr.setXYZ(0, 0, 0, 0);
@@ -845,8 +1364,14 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
       equatorFootNode.position.copy(footEqPos);
       equatorFootNode.visible = lyr.showEquatorial;
 
+      eclipticFootNode.position.copy(footEclPos);
+      eclipticFootNode.visible = showEclArcs;
+
+      galacticFootNode.position.copy(footGalPos);
+      galacticFootNode.visible = showGalArcs;
+
       vernalNode.position.copy(vernalPos);
-      vernalNode.visible = lyr.showEquatorial || lyr.showEcliptic;
+      vernalNode.visible = lyr.showEquatorial || showEcl;
 
       // -----------------------------------------------------------------------
       // 1. HORIZONTAL COORDINATES (Azimuth A, Altitude h, Vertical Circle)
@@ -954,7 +1479,7 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
 
         // Right Ascension arc α (from Vernal Equinox Υ eastward = opposite to westward H)
         const raRad = a.rightAscensionDeg * DEG2RAD;
-        if (raRad > 0.02 && raRad < Math.PI * 2 - 0.02 && lyr.showEcliptic) {
+        if (raRad > 0.02 && raRad < Math.PI * 2 - 0.02) {
           const raStart = lstRad; // Vernal equinox angle in (eS, eW) frame
           const raPts = buildPlaneCirclePoints(
             eS,
@@ -969,6 +1494,121 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
         } else {
           raArcMesh.visible = false;
         }
+      }
+
+      // -----------------------------------------------------------------------
+      // 2B. ECLIPTIC COORDINATES (λ, β, Ecliptic Meridian, ε=23.44° Obliquity Proof)
+      // -----------------------------------------------------------------------
+      eclLonArcMesh.visible = false;
+      eclLatArcMesh.visible = false;
+      eclLatSectorMesh.visible = false;
+      eclMeridianLine.visible = false;
+      obliqArcMesh.visible = false;
+      obliqSectorMesh.visible = false;
+
+      if (showEclArcs) {
+        const e0 = new THREE.Vector3(a.vernalEquinoxUnit.x, a.vernalEquinoxUnit.y, a.vernalEquinoxUnit.z).normalize();
+        const e90 = new THREE.Vector3(a.ecliptic90Unit.x, a.ecliptic90Unit.y, a.ecliptic90Unit.z).normalize();
+        const eNep = new THREE.Vector3(a.nepUnit.x, a.nepUnit.y, a.nepUnit.z).normalize();
+        const eFootEcl = new THREE.Vector3(a.eclipticFootUnit.x, a.eclipticFootUnit.y, a.eclipticFootUnit.z).normalize();
+
+        // Full Ecliptic Meridian passing through NEP, Star, SEP
+        const eclMerPts = buildPlaneCirclePoints(eFootEcl, eNep, SPHERE_RADIUS, 96);
+        swapGeometry(eclMeridianLine, new THREE.BufferGeometry().setFromPoints(eclMerPts));
+        eclMeridianLine.visible = true;
+
+        // Ecliptic Longitude λ arc (from Υ eastward toward Summer Solstice λ=90°)
+        const lamRad = a.eclipticLonDeg * DEG2RAD;
+        if (lamRad > 0.02 && lamRad < Math.PI * 2 - 0.02) {
+          const lamPts = buildPlaneCirclePoints(
+            e0,
+            e90,
+            SPHERE_RADIUS * 1.008,
+            Math.max(16, Math.round((lamRad / (Math.PI * 2)) * 96)),
+            0,
+            lamRad
+          );
+          swapGeometry(eclLonArcMesh, buildArcTubeGeometry(lamPts, 0.036, 8));
+          eclLonArcMesh.visible = true;
+        }
+
+        // Ecliptic Latitude β arc & sector (from eclipticFoot toward NEP)
+        const betaRad = a.eclipticLatDeg * DEG2RAD;
+        if (Math.abs(betaRad) > 0.015) {
+          const betaPts = buildPlaneCirclePoints(eFootEcl, eNep, SPHERE_RADIUS * 1.01, 32, 0, betaRad);
+          swapGeometry(eclLatArcMesh, buildArcTubeGeometry(betaPts, 0.038, 8));
+          updateSectorGeometry(eclLatSectorGeo, eFootEcl, eNep, SPHERE_RADIUS * 0.995, 0, betaRad, 28);
+          eclLatArcMesh.visible = true;
+          eclLatSectorMesh.visible = true;
+        }
+
+        // Obliquity proof wedge ε = 23.44° between NCP and NEP
+        const ncpU = new THREE.Vector3(a.ncpUnit.x, a.ncpUnit.y, a.ncpUnit.z).normalize();
+        const obliqPerp = eNep.clone().addScaledVector(ncpU, -ncpU.dot(eNep)).normalize();
+        const obliqProofR = SPHERE_RADIUS * 0.56;
+        updateSectorGeometry(obliqSectorGeo, ncpU, obliqPerp, obliqProofR, 0, obliqRad, 20);
+        const obliqPts = buildPlaneCirclePoints(ncpU, obliqPerp, obliqProofR, 20, 0, obliqRad);
+        swapGeometry(obliqArcMesh, buildArcTubeGeometry(obliqPts, 0.024, 8));
+        obliqSectorMesh.visible = true;
+        obliqArcMesh.visible = true;
+      }
+
+      // -----------------------------------------------------------------------
+      // 2C. GALACTIC COORDINATES (l, b, Galactic Meridian, i_G=62.87° Tilt Proof)
+      // -----------------------------------------------------------------------
+      galLonArcMesh.visible = false;
+      galLatArcMesh.visible = false;
+      galLatSectorMesh.visible = false;
+      galMeridianLine.visible = false;
+      galInclArcMesh.visible = false;
+      galInclSectorMesh.visible = false;
+
+      if (showGalArcs) {
+        const g0 = new THREE.Vector3(a.galacticCenterUnit.x, a.galacticCenterUnit.y, a.galacticCenterUnit.z).normalize();
+        const g90 = new THREE.Vector3(a.galactic90Unit.x, a.galactic90Unit.y, a.galactic90Unit.z).normalize();
+        const gNgp = new THREE.Vector3(a.ngpUnit.x, a.ngpUnit.y, a.ngpUnit.z).normalize();
+        const gFoot = new THREE.Vector3(a.galacticFootUnit.x, a.galacticFootUnit.y, a.galacticFootUnit.z).normalize();
+
+        // Full Galactic Meridian passing through NGP, Star, SGP
+        const galMerPts = buildPlaneCirclePoints(gFoot, gNgp, SPHERE_RADIUS, 96);
+        swapGeometry(galMeridianLine, new THREE.BufferGeometry().setFromPoints(galMerPts));
+        galMeridianLine.visible = true;
+
+        // Galactic Longitude l arc (from Galactic Center Sgr A* toward Cygnus l=90°)
+        const lRad = a.galacticLonDeg * DEG2RAD;
+        if (lRad > 0.02 && lRad < Math.PI * 2 - 0.02) {
+          const lPts = buildPlaneCirclePoints(
+            g0,
+            g90,
+            SPHERE_RADIUS * 1.008,
+            Math.max(16, Math.round((lRad / (Math.PI * 2)) * 96)),
+            0,
+            lRad
+          );
+          swapGeometry(galLonArcMesh, buildArcTubeGeometry(lPts, 0.036, 8));
+          galLonArcMesh.visible = true;
+        }
+
+        // Galactic Latitude b arc & sector (from galacticFoot toward NGP)
+        const bRad = a.galacticLatDeg * DEG2RAD;
+        if (Math.abs(bRad) > 0.015) {
+          const bPts = buildPlaneCirclePoints(gFoot, gNgp, SPHERE_RADIUS * 1.01, 32, 0, bRad);
+          swapGeometry(galLatArcMesh, buildArcTubeGeometry(bPts, 0.038, 8));
+          updateSectorGeometry(galLatSectorGeo, gFoot, gNgp, SPHERE_RADIUS * 0.995, 0, bRad, 28);
+          galLatArcMesh.visible = true;
+          galLatSectorMesh.visible = true;
+        }
+
+        // Galactic Plane Inclination proof wedge i_G = 62.87° between NCP and NGP
+        const ncpU = new THREE.Vector3(a.ncpUnit.x, a.ncpUnit.y, a.ncpUnit.z).normalize();
+        const galPerp = gNgp.clone().addScaledVector(ncpU, -ncpU.dot(gNgp)).normalize();
+        const galInclRad = GALACTIC_INCLINATION_DEG * DEG2RAD;
+        const galProofR = SPHERE_RADIUS * 0.48;
+        updateSectorGeometry(galInclSectorGeo, ncpU, galPerp, galProofR, 0, galInclRad, 24);
+        const galInclPts = buildPlaneCirclePoints(ncpU, galPerp, galProofR, 24, 0, galInclRad);
+        swapGeometry(galInclArcMesh, buildArcTubeGeometry(galInclPts, 0.024, 8));
+        galInclSectorMesh.visible = true;
+        galInclArcMesh.visible = true;
       }
 
       // -----------------------------------------------------------------------
@@ -1010,6 +1650,29 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
           const phiZenPts = buildPlaneCirclePoints(eqUpperDir, zenithPerp, zProofR, 24, 0, absPhi);
           swapGeometry(phiZenithArcMesh, buildArcTubeGeometry(phiZenPts, 0.022, 8));
         }
+      }
+
+      // Earth-surface geographic latitude proof arc (unit radius, scaled by earthR in updateMorphTransform)
+      const absPhiEarth = Math.abs(phi);
+      if (absPhiEarth > 0.03) {
+        const isNorthEarth = a.latitudeDeg >= 0;
+        const eqDirEarth = new THREE.Vector3(
+          0,
+          Math.cos(absPhiEarth),
+          isNorthEarth ? Math.sin(absPhiEarth) : -Math.sin(absPhiEarth)
+        );
+        const zPerpEarth = new THREE.Vector3(
+          0,
+          Math.sin(absPhiEarth),
+          isNorthEarth ? -Math.cos(absPhiEarth) : Math.cos(absPhiEarth)
+        );
+        updateSectorGeometry(earthLatSectorGeo, eqDirEarth, zPerpEarth, 1.07, 0, absPhiEarth, 20);
+        const earthArcPts = buildPlaneCirclePoints(eqDirEarth, zPerpEarth, 1.08, 20, 0, absPhiEarth);
+        swapGeometry(earthLatArcMesh, buildArcTubeGeometry(earthArcPts, 0.028, 8));
+        const eqRayAttr = earthEqRayLine.geometry.attributes.position as THREE.BufferAttribute;
+        eqRayAttr.setXYZ(0, 0, 0, 0);
+        eqRayAttr.setXYZ(1, eqDirEarth.x * 1.12, eqDirEarth.y * 1.12, eqDirEarth.z * 1.12);
+        eqRayAttr.needsUpdate = true;
       }
 
       // -----------------------------------------------------------------------
@@ -1077,31 +1740,46 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
       // 6. UPDATE 3D -> 2D LABEL ANCHORS
       // -----------------------------------------------------------------------
       const showLbl = lyr.showLabels;
+      const hideLocalHorizonLabels =
+        isLeveled && (activeSys === 'ecliptic' || activeSys === 'galactic');
+
       labelAnchors.zenith.pos.set(0, SPHERE_RADIUS + 0.38, 0);
-      labelAnchors.zenith.visible = showLbl;
+      labelAnchors.zenith.visible = showLbl && !hideLocalHorizonLabels;
 
       labelAnchors.nadir.pos.set(0, -SPHERE_RADIUS - 0.35, 0);
-      labelAnchors.nadir.visible = showLbl;
+      labelAnchors.nadir.visible = showLbl && !hideLocalHorizonLabels;
 
       labelAnchors.ncp.pos.copy(ncpPos).multiplyScalar(1.1);
-      labelAnchors.ncp.text = a.latitudeDeg >= 0 ? `NCP (h=${formatDeg(a.latitudeDeg, 0)})` : 'NCP';
+      labelAnchors.ncp.text =
+        !hideLocalHorizonLabels && a.latitudeDeg >= 0
+          ? `NCP (h=${formatDeg(a.latitudeDeg, 0)})`
+          : 'NCP';
       labelAnchors.ncp.visible = showLbl;
 
       labelAnchors.scp.pos.copy(scpPos).multiplyScalar(1.1);
-      labelAnchors.scp.text = a.latitudeDeg < 0 ? `SCP (h=${formatDeg(-a.latitudeDeg, 0)})` : 'SCP';
+      labelAnchors.scp.text =
+        !hideLocalHorizonLabels && a.latitudeDeg < 0
+          ? `SCP (h=${formatDeg(-a.latitudeDeg, 0)})`
+          : 'SCP';
       labelAnchors.scp.visible = showLbl;
 
       labelAnchors.north.pos.set(0, 0.25, -SPHERE_RADIUS - 0.28);
-      labelAnchors.north.visible = showLbl;
+      labelAnchors.north.visible = showLbl && !hideLocalHorizonLabels;
       labelAnchors.south.pos.set(0, 0.25, SPHERE_RADIUS + 0.28);
-      labelAnchors.south.visible = showLbl;
+      labelAnchors.south.visible = showLbl && !hideLocalHorizonLabels;
       labelAnchors.east.pos.set(SPHERE_RADIUS + 0.28, 0.25, 0);
-      labelAnchors.east.visible = showLbl;
+      labelAnchors.east.visible = showLbl && !hideLocalHorizonLabels;
       labelAnchors.west.pos.set(-SPHERE_RADIUS - 0.28, 0.25, 0);
-      labelAnchors.west.visible = showLbl;
+      labelAnchors.west.visible = showLbl && !hideLocalHorizonLabels;
 
       labelAnchors.star.pos.copy(starPos).multiplyScalar(1.09);
-      labelAnchors.star.text = `Yıldız (X)`;
+      labelAnchors.star.text = isSunMode
+        ? a.isAboveHorizon || hideLocalHorizonLabels
+          ? `☉ Güneş (${sol.dateLabel})`
+          : `☉ Güneş (${sol.dateLabel} · Gece)`
+        : a.isAboveHorizon || hideLocalHorizonLabels
+        ? 'Yıldız (X)'
+        : 'Yıldız (X · Ufuk Altı)';
       labelAnchors.star.visible = showLbl;
 
       // Equator label at East-South mid-arc
@@ -1111,10 +1789,150 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
         .normalize()
         .multiplyScalar(SPHERE_RADIUS + 0.32);
       labelAnchors.equator.pos.copy(eqLabelVec);
-      labelAnchors.equator.visible = showLbl;
+      labelAnchors.equator.visible = showLbl && (lyr.showEquatorial || !hideLocalHorizonLabels);
 
       labelAnchors.vernal.pos.copy(vernalPos).multiplyScalar(1.09);
-      labelAnchors.vernal.visible = showLbl && (lyr.showEquatorial || lyr.showEcliptic);
+      labelAnchors.vernal.text = showEclArcs ? 'Υ (λ=0° · 21 Mart)' : 'Υ (21 Mart)';
+      labelAnchors.vernal.visible = showLbl && (lyr.showEquatorial || showEcl);
+
+      // Summer/Winter Solstices, Autumnal Equinox, Date-Driven Sun & Ecliptic (NEP/SEP/λ/β/ε) labels
+      if (showEcl) {
+        equatorialGroup.updateMatrix();
+        eclipticGroup.updateMatrix();
+        const sPos = summerSolsticeNode.position
+          .clone()
+          .applyMatrix4(eclipticGroup.matrix)
+          .applyMatrix4(equatorialGroup.matrix)
+          .multiplyScalar(1.1);
+        const wPos = winterSolsticeNode.position
+          .clone()
+          .applyMatrix4(eclipticGroup.matrix)
+          .applyMatrix4(equatorialGroup.matrix)
+          .multiplyScalar(1.1);
+        const aPos = autumnEquinoxNode.position
+          .clone()
+          .applyMatrix4(eclipticGroup.matrix)
+          .applyMatrix4(equatorialGroup.matrix)
+          .multiplyScalar(1.1);
+        const sunPos = eclipticSunNode.position
+          .clone()
+          .applyMatrix4(eclipticGroup.matrix)
+          .applyMatrix4(equatorialGroup.matrix)
+          .multiplyScalar(1.12);
+
+        labelAnchors.solsticeSummer.pos.copy(sPos);
+        labelAnchors.solsticeSummer.visible = showLbl;
+        labelAnchors.solsticeWinter.pos.copy(wPos);
+        labelAnchors.solsticeWinter.visible = showLbl;
+        labelAnchors.equinoxAutumn.pos.copy(aPos);
+        labelAnchors.equinoxAutumn.visible = showLbl;
+        labelAnchors.eclipticSun.pos.copy(sunPos);
+        labelAnchors.eclipticSun.text = `☉ Güneş (${sol.dateLabel})`;
+        labelAnchors.eclipticSun.visible = showLbl && !isSunMode;
+
+        // NEP / SEP & Ecliptic coordinate arc labels
+        labelAnchors.nep.pos.copy(nepPos).multiplyScalar(1.1);
+        labelAnchors.nep.text = 'NEP (β=+90°)';
+        labelAnchors.nep.visible = showLbl && showEclArcs;
+
+        labelAnchors.sep.pos.copy(sepPos).multiplyScalar(1.1);
+        labelAnchors.sep.text = 'SEP (β=−90°)';
+        labelAnchors.sep.visible = showLbl && showEclArcs;
+
+        const midLamRad = (a.eclipticLonDeg * DEG2RAD) / 2;
+        labelAnchors.eclLon.pos
+          .set(a.vernalEquinoxUnit.x, a.vernalEquinoxUnit.y, a.vernalEquinoxUnit.z)
+          .multiplyScalar(Math.cos(midLamRad))
+          .addScaledVector(
+            new THREE.Vector3(a.ecliptic90Unit.x, a.ecliptic90Unit.y, a.ecliptic90Unit.z),
+            Math.sin(midLamRad)
+          )
+          .multiplyScalar(SPHERE_RADIUS * 0.84);
+        labelAnchors.eclLon.text = `λ = ${a.eclipticLonDeg.toFixed(0)}°`;
+        labelAnchors.eclLon.visible = showLbl && showEclArcs && a.eclipticLonDeg > 10 && a.eclipticLonDeg < 350;
+
+        const midBetaRad = (a.eclipticLatDeg * DEG2RAD) / 2;
+        labelAnchors.eclLat.pos
+          .set(a.eclipticFootUnit.x, a.eclipticFootUnit.y, a.eclipticFootUnit.z)
+          .multiplyScalar(Math.cos(midBetaRad))
+          .addScaledVector(new THREE.Vector3(a.nepUnit.x, a.nepUnit.y, a.nepUnit.z), Math.sin(midBetaRad))
+          .multiplyScalar(SPHERE_RADIUS * 1.08);
+        labelAnchors.eclLat.text = `β = ${formatDeg(a.eclipticLatDeg, 0, true)}`;
+        labelAnchors.eclLat.visible = showLbl && showEclArcs && Math.abs(a.eclipticLatDeg) > 6;
+
+        const midObliq = ncpPos.clone().add(nepPos).normalize().multiplyScalar(SPHERE_RADIUS * 0.56);
+        labelAnchors.obliqProof.pos.copy(midObliq);
+        labelAnchors.obliqProof.text = 'ε = 23.4°';
+        labelAnchors.obliqProof.visible = showLbl && showEclArcs;
+      } else {
+        labelAnchors.solsticeSummer.visible = false;
+        labelAnchors.solsticeWinter.visible = false;
+        labelAnchors.equinoxAutumn.visible = false;
+        labelAnchors.eclipticSun.visible = false;
+        labelAnchors.nep.visible = false;
+        labelAnchors.sep.visible = false;
+        labelAnchors.eclLon.visible = false;
+        labelAnchors.eclLat.visible = false;
+        labelAnchors.obliqProof.visible = false;
+      }
+
+      // Galactic (NGP/SGP, GC Sgr A*, l=90°, l=180°, l, b, i_G=62.9°) labels
+      if (showGal) {
+        labelAnchors.ngp.pos.copy(ngpPos).multiplyScalar(1.1);
+        labelAnchors.ngp.text = 'NGP (b=+90°)';
+        labelAnchors.ngp.visible = showLbl;
+
+        labelAnchors.sgp.pos.copy(sgpPos).multiplyScalar(1.1);
+        labelAnchors.sgp.text = 'SGP (b=−90°)';
+        labelAnchors.sgp.visible = showLbl && showGalArcs;
+
+        labelAnchors.galCenter.pos.copy(gcPos).multiplyScalar(1.11);
+        labelAnchors.galCenter.text = 'GC · Sgr A* (l=0°)';
+        labelAnchors.galCenter.visible = showLbl;
+
+        labelAnchors.gal90.pos.copy(g90Pos).multiplyScalar(1.1);
+        labelAnchors.gal90.text = 'l=90° (Kuğu)';
+        labelAnchors.gal90.visible = showLbl && showGalArcs;
+
+        labelAnchors.galAnti.pos.copy(gcPos).multiplyScalar(-1.1);
+        labelAnchors.galAnti.text = 'l=180°';
+        labelAnchors.galAnti.visible = showLbl && showGalArcs;
+
+        const midGalLRad = (a.galacticLonDeg * DEG2RAD) / 2;
+        labelAnchors.galLon.pos
+          .set(a.galacticCenterUnit.x, a.galacticCenterUnit.y, a.galacticCenterUnit.z)
+          .multiplyScalar(Math.cos(midGalLRad))
+          .addScaledVector(
+            new THREE.Vector3(a.galactic90Unit.x, a.galactic90Unit.y, a.galactic90Unit.z),
+            Math.sin(midGalLRad)
+          )
+          .multiplyScalar(SPHERE_RADIUS * 0.84);
+        labelAnchors.galLon.text = `l = ${a.galacticLonDeg.toFixed(0)}°`;
+        labelAnchors.galLon.visible = showLbl && showGalArcs && a.galacticLonDeg > 10 && a.galacticLonDeg < 350;
+
+        const midGalBRad = (a.galacticLatDeg * DEG2RAD) / 2;
+        labelAnchors.galLat.pos
+          .set(a.galacticFootUnit.x, a.galacticFootUnit.y, a.galacticFootUnit.z)
+          .multiplyScalar(Math.cos(midGalBRad))
+          .addScaledVector(new THREE.Vector3(a.ngpUnit.x, a.ngpUnit.y, a.ngpUnit.z), Math.sin(midGalBRad))
+          .multiplyScalar(SPHERE_RADIUS * 1.08);
+        labelAnchors.galLat.text = `b = ${formatDeg(a.galacticLatDeg, 0, true)}`;
+        labelAnchors.galLat.visible = showLbl && showGalArcs && Math.abs(a.galacticLatDeg) > 6;
+
+        const midGalIncl = ncpPos.clone().add(ngpPos).normalize().multiplyScalar(SPHERE_RADIUS * 0.5);
+        labelAnchors.galInclProof.pos.copy(midGalIncl);
+        labelAnchors.galInclProof.text = 'i_G = 62.9°';
+        labelAnchors.galInclProof.visible = showLbl && showGalArcs;
+      } else {
+        labelAnchors.ngp.visible = false;
+        labelAnchors.sgp.visible = false;
+        labelAnchors.galCenter.visible = false;
+        labelAnchors.gal90.visible = false;
+        labelAnchors.galAnti.visible = false;
+        labelAnchors.galLon.visible = false;
+        labelAnchors.galLat.visible = false;
+        labelAnchors.galInclProof.visible = false;
+      }
 
       // Azimuth midpoint label
       const startAzRad = azOrg === 'N' ? 0 : Math.PI;
@@ -1160,6 +1978,63 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
       labelAnchors.hourAngle.text = `H = ${a.hourAngleHours.toFixed(1)}s`;
       labelAnchors.hourAngle.visible = showLbl && lyr.showEquatorial && a.hourAngleDeg > 12 && a.hourAngleDeg < 348;
 
+      // Right Ascension midpoint label (α, violet)
+      const midRaAng = lstRad - (a.rightAscensionDeg * DEG2RAD) / 2;
+      labelAnchors.rightAscension.pos
+        .copy(eS)
+        .multiplyScalar(Math.cos(midRaAng))
+        .addScaledVector(new THREE.Vector3(-1, 0, 0), Math.sin(midRaAng))
+        .multiplyScalar(SPHERE_RADIUS * 0.91);
+      labelAnchors.rightAscension.text = `α = ${a.rightAscensionHours.toFixed(1)}s`;
+      labelAnchors.rightAscension.visible =
+        showLbl && lyr.showEquatorial && a.rightAscensionDeg > 16 && a.rightAscensionDeg < 344;
+
+      // PZX Spherical Triangle side-length labels (exact in both hemispheres)
+      if (lyr.showPzxTriangle) {
+        const pUnit =
+          a.latitudeDeg >= 0
+            ? new THREE.Vector3(a.ncpUnit.x, a.ncpUnit.y, a.ncpUnit.z)
+            : new THREE.Vector3(a.scpUnit.x, a.scpUnit.y, a.scpUnit.z);
+        const zUnit = new THREE.Vector3(0, 1, 0);
+        const xUnit = new THREE.Vector3(a.starUnit.x, a.starUnit.y, a.starUnit.z);
+
+        const midPZ = pUnit.clone().add(zUnit);
+        if (midPZ.lengthSq() > 1e-4) {
+          midPZ.normalize().multiplyScalar(SPHERE_RADIUS * 1.07);
+          labelAnchors.pzxPZ.pos.copy(midPZ);
+          labelAnchors.pzxPZ.text = `90°−|φ| = ${(90 - Math.abs(a.latitudeDeg)).toFixed(0)}°`;
+          labelAnchors.pzxPZ.visible = showLbl && Math.abs(a.latitudeDeg) < 82;
+        } else {
+          labelAnchors.pzxPZ.visible = false;
+        }
+
+        const midPX = pUnit.clone().add(xUnit);
+        const polarDist = a.latitudeDeg >= 0 ? 90 - a.declinationDeg : 90 + a.declinationDeg;
+        if (midPX.lengthSq() > 1e-4) {
+          midPX.normalize().multiplyScalar(SPHERE_RADIUS * 1.07);
+          labelAnchors.pzxPX.pos.copy(midPX);
+          labelAnchors.pzxPX.text = `${a.latitudeDeg >= 0 ? '90°−δ' : '90°+δ'} = ${polarDist.toFixed(0)}°`;
+          labelAnchors.pzxPX.visible = showLbl && polarDist > 10 && polarDist < 170;
+        } else {
+          labelAnchors.pzxPX.visible = false;
+        }
+
+        const midZX = zUnit.clone().add(xUnit);
+        const zenithDist = 90 - a.altitudeDeg;
+        if (midZX.lengthSq() > 1e-4) {
+          midZX.normalize().multiplyScalar(SPHERE_RADIUS * 1.07);
+          labelAnchors.pzxZX.pos.copy(midZX);
+          labelAnchors.pzxZX.text = `z = ${zenithDist.toFixed(0)}°`;
+          labelAnchors.pzxZX.visible = showLbl && zenithDist > 10 && zenithDist < 170;
+        } else {
+          labelAnchors.pzxZX.visible = false;
+        }
+      } else {
+        labelAnchors.pzxPZ.visible = false;
+        labelAnchors.pzxPX.visible = false;
+        labelAnchors.pzxZX.visible = false;
+      }
+
       // Angle proof labels (φ and 90°-φ)
       const isNorth = a.latitudeDeg >= 0;
       const absPhi = Math.abs(phi);
@@ -1189,42 +2064,120 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
       labelAnchors.phiZenith.visible = showLbl && showProofs && Math.abs(a.latitudeDeg) > 12 && Math.abs(a.latitudeDeg) < 82;
     };
 
-    const updateMorphTransform = () => {
-      // Rotate worldRoot continuously from Earth-Axis-Vertical (blend=0) to Horizon-Flat (blend=1)
-      const tiltRad = (1 - smoothBlend) * ((90 - smoothLat) * DEG2RAD);
-      worldRoot.rotation.x = tiltRad;
+    const updateMorphTransform = (dt = 0.016, snapOrientation = false): boolean => {
+      const {
+        astro: a,
+        activeSystem: activeSys,
+        levelSystemPlane: isLeveled,
+        layers: lyr,
+      } = propsRef.current;
+      const currentLat = a.latitudeDeg;
+      const isDeepSkyLeveled =
+        isLeveled && (activeSys === 'ecliptic' || activeSys === 'galactic');
+
+      // Compute exact target worldRoot orientation quaternion:
+      //  - Standard local sky / Earth-morph mode: rotateX((1 - smoothBlend)*(90° - φ))
+      //  - Leveled fundamental plane mode: put active system's fundamental plane horizontal & North Pole straight UP (+Y)
+      if (isLeveled && activeSys === 'equatorial') {
+        _targetWorldQuat.setFromAxisAngle(_xAxis, (90 - currentLat) * DEG2RAD);
+      } else if (isLeveled && activeSys === 'ecliptic') {
+        _basisX.set(a.ecliptic90Unit.x, a.ecliptic90Unit.y, a.ecliptic90Unit.z).normalize();
+        _basisY.set(a.nepUnit.x, a.nepUnit.y, a.nepUnit.z).normalize();
+        _basisZ.set(a.vernalEquinoxUnit.x, a.vernalEquinoxUnit.y, a.vernalEquinoxUnit.z).normalize();
+        _basisMat.makeBasis(_basisX, _basisY, _basisZ);
+        _targetWorldQuat.setFromRotationMatrix(_basisMat).invert();
+      } else if (isLeveled && activeSys === 'galactic') {
+        _basisX.set(a.galactic90Unit.x, a.galactic90Unit.y, a.galactic90Unit.z).normalize();
+        _basisY.set(a.ngpUnit.x, a.ngpUnit.y, a.ngpUnit.z).normalize();
+        _basisZ.set(a.galacticCenterUnit.x, a.galacticCenterUnit.y, a.galacticCenterUnit.z).normalize();
+        _basisMat.makeBasis(_basisX, _basisY, _basisZ);
+        _targetWorldQuat.setFromRotationMatrix(_basisMat).invert();
+      } else {
+        const tiltRad = (1 - smoothBlend) * ((90 - currentLat) * DEG2RAD);
+        _targetWorldQuat.setFromAxisAngle(_xAxis, tiltRad);
+      }
+
+      let quatMoving = false;
+      const angleDiff = worldRoot.quaternion.angleTo(_targetWorldQuat);
+      if (snapOrientation || angleDiff < 0.002 || (!isLeveled && smoothBlend < 0.02)) {
+        worldRoot.quaternion.copy(_targetWorldQuat);
+      } else {
+        const alpha = 1 - Math.exp(-8.5 * dt);
+        worldRoot.quaternion.slerp(_targetWorldQuat, alpha);
+        quatMoving = true;
+      }
+
+      // Effective morph blend (force central compact Earth when viewing leveled Ecliptic/Galactic plane)
+      const effBlend = isDeepSkyLeveled ? 1 : smoothBlend;
 
       // Earth shrinks smoothly from large globe (1.58) to central reference Earth (0.24)
-      const earthR = THREE.MathUtils.lerp(1.58, 0.24, smoothBlend);
+      const earthR = THREE.MathUtils.lerp(1.58, 0.24, effBlend);
       earthGroup.scale.setScalar(earthR);
 
       // Observer sits flush on Earth's surface (0, earthR, 0) -> smoothly lands on Horizon Disc center
-      const obsY = THREE.MathUtils.lerp(earthR, 0.015, Math.pow(smoothBlend, 1.4));
+      const obsY = THREE.MathUtils.lerp(earthR, 0.015, Math.pow(effBlend, 1.4));
       observerRig.position.set(0, obsY, 0);
-      observerRig.scale.setScalar(THREE.MathUtils.lerp(0.82, 0.62, smoothBlend));
+      observerRig.scale.setScalar(THREE.MathUtils.lerp(0.82, 0.62, effBlend));
+      observerRig.visible = !isDeepSkyLeveled;
 
-      // Observer's Tangent Horizon Disc starts tangent to Earth at y = earthR (r = 2.35),
-      // and expands & slides seamlessly into the full Celestial Sphere Horizon at y = 0.008 (r = SPHERE_RADIUS)!
-      const discY = THREE.MathUtils.lerp(earthR + 0.01, 0.008, smoothBlend);
-      const discR = THREE.MathUtils.lerp(2.45, SPHERE_RADIUS, smoothBlend);
+      // Observer's Tangent Horizon Disc
+      const discY = THREE.MathUtils.lerp(earthR + 0.01, 0.008, effBlend);
+      const discR = THREE.MathUtils.lerp(2.45, SPHERE_RADIUS, effBlend);
       horizonDisc.position.y = discY;
       horizonDisc.scale.set(discR, 1, discR);
+      horizonDiscMat.opacity = isDeepSkyLeveled ? 0.14 : 0.92;
 
       tangentBezel.position.y = discY;
       tangentBezel.scale.set(discR, 1, discR);
+      tangentBezel.visible = !isDeepSkyLeveled;
 
-      // True Geocentric Horizon ring at y = 0 is subtly shown when blend < 0.9 to teach parallelism
-      trueHorizonRingMat.opacity = THREE.MathUtils.lerp(0.55, 0.9, smoothBlend);
+      // Dim local horizon scaffolding in leveled deep-sky modes so Ecliptic/Galactic plane shines
+      trueHorizonRingMat.opacity = isDeepSkyLeveled ? 0.22 : THREE.MathUtils.lerp(0.55, 0.9, effBlend);
+      meridianRing.visible = !isDeepSkyLeveled;
+      primeVertRing.visible = !isDeepSkyLeveled;
+      zenithAxisLine.visible = !isDeepSkyLeveled;
+      zenithRay.visible = !isDeepSkyLeveled;
+      zenithNode.visible = !isDeepSkyLeveled;
+      nadirNode.visible = !isDeepSkyLeveled;
 
-      // Update Observer label anchor
+      // Earth-surface geographic latitude proof arc (visible while Earth globe is prominent)
+      const showEarthLat =
+        !isDeepSkyLeveled &&
+        lyr.showAngleProofs &&
+        smoothBlend < 0.78 &&
+        Math.abs(currentLat) > 2;
+      earthLatGroup.visible = showEarthLat;
+      earthLatGroup.scale.setScalar(earthR);
+
+      // Update Observer, Tangent Horizon & Earth-Surface Latitude label anchors
       labelAnchors.observer.pos.set(0.32, obsY + 0.58, 0.25);
-      labelAnchors.observer.visible = propsRef.current.layers.showLabels && smoothBlend < 0.72;
+      labelAnchors.observer.visible = !isDeepSkyLeveled && lyr.showLabels && smoothBlend < 0.72;
+
+      labelAnchors.tangentHorizon.pos.set(0, discY + 0.14, -discR * 0.96);
+      labelAnchors.tangentHorizon.visible = !isDeepSkyLeveled && lyr.showLabels && smoothBlend < 0.48;
+
+      const absPhiCur = Math.abs(currentLat) * DEG2RAD;
+      const isNorthCur = currentLat >= 0;
+      labelAnchors.earthPhi.pos.set(
+        0,
+        Math.cos(absPhiCur / 2) * earthR * 1.24,
+        (isNorthCur ? 1 : -1) * Math.sin(absPhiCur / 2) * earthR * 1.24
+      );
+      labelAnchors.earthPhi.text = `Enlem φ = ${Math.abs(currentLat).toFixed(0)}°`;
+      labelAnchors.earthPhi.visible =
+        !isDeepSkyLeveled && lyr.showLabels && showEarthLat && smoothBlend < 0.62 && Math.abs(currentLat) > 7;
+
+      return quatMoving;
     };
+
+    // Pre-allocated screen-space label buffer for collision avoidance (Zero GC)
+    const placedLabels: { x: number; y: number }[] = [];
 
     const projectLabelsToDOM = () => {
       const w = renderer.domElement.clientWidth;
       const h = renderer.domElement.clientHeight;
       worldRoot.updateMatrixWorld(true);
+      placedLabels.length = 0;
 
       for (const def of LABEL_DEFS) {
         const el = labelElsRef.current[def.id];
@@ -1245,12 +2198,26 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
         }
 
         const sx = (_projVec.x * 0.5 + 0.5) * w;
-        const sy = (-_projVec.y * 0.5 + 0.5) * h;
+        let sy = (-_projVec.y * 0.5 + 0.5) * h;
 
         if (sx < -40 || sx > w + 40 || sy < -20 || sy > h + 20) {
           el.style.opacity = '0';
           continue;
         }
+
+        // Lightweight collision de-overlapping (prevents NCP/Z or NCP/K stacking at Poles/Equator)
+        for (let iter = 0; iter < 3; iter++) {
+          let nudged = false;
+          for (let j = 0; j < placedLabels.length; j++) {
+            const p = placedLabels[j];
+            if (Math.abs(sx - p.x) < 68 && Math.abs(sy - p.y) < 21) {
+              sy = sy >= p.y ? p.y + 22 : p.y - 22;
+              nudged = true;
+            }
+          }
+          if (!nudged) break;
+        }
+        placedLabels.push({ x: sx, y: sy });
 
         el.style.opacity = '1';
         el.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -50%)`;
@@ -1262,7 +2229,7 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
 
     // Pre-warm shaders on hardware GPU
     rebuildDynamicGeometry();
-    updateMorphTransform();
+    updateMorphTransform(0.016, true);
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
     }
@@ -1315,22 +2282,14 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
         needsMoreFrames = true;
       }
 
-      // 2. Smooth exponential damping for Earth <-> Horizon morph & Latitude tilt
+      // 2. Smooth exponential damping for Earth <-> Horizon morph
       const targetBlend = propsRef.current.frameBlend;
-      const targetLat = propsRef.current.astro.latitudeDeg;
 
       if (Math.abs(smoothBlend - targetBlend) > 0.0008) {
         smoothBlend = THREE.MathUtils.damp(smoothBlend, targetBlend, 7.5, dt);
         needsMoreFrames = true;
       } else {
         smoothBlend = targetBlend;
-      }
-
-      if (Math.abs(smoothLat - targetLat) > 0.02) {
-        smoothLat = THREE.MathUtils.damp(smoothLat, targetLat, 9.5, dt);
-        needsMoreFrames = true;
-      } else {
-        smoothLat = targetLat;
       }
 
       // 3. Smooth damped camera preset transitions (canceled on OrbitControls 'start')
@@ -1351,7 +2310,9 @@ export const CelestialViewport: React.FC<CelestialViewportProps> = ({
         geometryDirty = false;
       }
 
-      updateMorphTransform();
+      if (updateMorphTransform(dt, false)) {
+        needsMoreFrames = true;
+      }
 
       // Update OrbitControls; if damping still moving, keep requesting frames
       const prevCamX = camera.position.x;

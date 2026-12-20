@@ -1,0 +1,12 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny safety net: application uses Firebase Auth (Google Sign-In)
+    // with server-side ID token verification for AI access; no client Firestore
+    // collections are exposed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
